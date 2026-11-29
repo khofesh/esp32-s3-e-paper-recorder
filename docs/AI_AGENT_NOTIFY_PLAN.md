@@ -3,7 +3,7 @@
 When the board is plugged into a computer (macOS, Windows, Linux) it shows up as a USB CDC serial port. A coding agent (Claude Code, opencode, …) sends it a short message when it needs the user: a permission prompt, a question, or "done, waiting for input". The board then:
 
 1. Opens a **Confirmation page** (an overlay above whichever page is showing).
-2. Plays `ai_agent_confirmation.wav`.
+2. Plays `/sdcard/ai_agent_confirmation.wav` (stored on the SD card; nothing is embedded in flash).
 
 Branch: `feature/ai-agent-notification`.
 
@@ -138,22 +138,16 @@ Overlay container built in `ui_pages_init()`, full 200x200, hidden by default, o
 
 ### 3.4 Sound (`components/user_app/user_app.cpp`)
 
-**Source**, picked per event:
-1. `/sdcard/ai_agent_confirmation.wav` if the SD card is mounted and the file parses, so the user can swap the sound without reflashing.
-2. Otherwise the copy embedded in the firmware: `components/user_app/assets/ai_agent_confirmation.wav` through `EMBED_FILES` in `CMakeLists.txt` (`_binary_ai_agent_confirmation_wav_start/_end`).
+**Source**: `/sdcard/ai_agent_confirmation.wav` only, already on the card. No copy is embedded in the firmware (no `EMBED_FILES`, no flash cost); swapping the file changes the sound without reflashing.
 
-**Format** of the embedded file: PCM 16-bit, mono, 16 kHz, ≤ 2 s (≤ 64 KB of flash), with a plain 44-byte header:
+If the card is not mounted, or the file is missing or does not parse: the page still shows, no sound plays, the LED blinks 3×, and one `ESP_LOGW` is logged.
 
-```
-ffmpeg -i src.wav -ac 1 -ar 16000 -sample_fmt s16 -map_metadata -1 -bitexact ai_agent_confirmation.wav
-```
-
-The SD copy can be any rate or channel count `wav_read_info` accepts.
+**Format**: any rate or channel count `wav_read_info` accepts (PCM 16-bit). Keep it short (≤ 2 s).
 
 **Code changes**
-- `storage_bsp`: add `wav_parse_header(const uint8_t *buf, size_t len, …)` that `wav_read_info` also uses. It walks chunks instead of assuming the data starts at byte 44; the player switches to the real data offset.
-- `user_app`: give `player_task` a source abstraction (file or memory pointer) so the chime and file playback share one path: power rail, `audio_play_begin`, writes, `audio_play_end`.
-- New `play_chime()`, called from `app_task` on `EVT_AGENT_NOTIFY`.
+- `storage_bsp`: make `wav_read_info` walk chunks instead of assuming the data starts at byte 44; the player seeks to the real data offset.
+- `user_app`: play the chime through the existing file path in `player_task` (power rail, `audio_play_begin`, writes, `audio_play_end`), with a flag marking it as the chime so the interlock can tell it apart from a user file.
+- New `play_chime()`, called from `app_task` on `EVT_AGENT_NOTIFY`; it checks the file exists before handing it to `player_task`.
 
 **Interlock** (one codec, SPEC 6):
 
@@ -243,8 +237,8 @@ Anything that can run a shell command on "needs input" can call `agent_notify.py
 | 1 | `usb_link` component: RX line assembly, `ping`→`pong`, logs still visible | `agent_notify.py ping` prints `pong` on Linux |
 | 2 | `app_state` notice + events; `notify`/`clear` parsing with truncation | notices show up in the log |
 | 3 | Confirmation overlay + Dismiss + return to the previous page | notify/clear/dismiss work from any page |
-| 4 | Generalized WAV parse, player source abstraction, embedded asset, `play_chime()`, interlock, rate limit | chime plays when idle; recording is untouched |
-| 5 | SD override file, `agent_sound` setting | swapping the SD file changes the sound |
+| 4 | Chunk-walking WAV parse, `play_chime()` from the SD file, interlock, rate limit, missing-file fallback | chime plays when idle; recording is untouched; no card → LED blink only |
+| 5 | `agent_sound` setting | toggling it mutes the chime |
 | 6 | `power_task` inhibits sleep while connected | board stays awake with USB in, sleeps as before on battery |
 | 7 | `agent_notify.py` + Claude Code hooks + opencode plugin | end to end on Linux |
 | 8 | Test on macOS and Windows (DTR/RTS reset, port discovery) | no reset on open on any OS |
@@ -281,4 +275,3 @@ Anything that can run a shell command on "needs input" can call `agent_notify.py
 1. Sound during a recording: skip it (planned) or also stop the recording?
 2. Should the overlay time out by itself (for example after 10 min), or stay until it is dismissed or cleared?
 3. `idle` notices: show the full page like permissions, or something quieter (no sound, a small badge on Home)?
-4. Do you have a chime source for `ai_agent_confirmation.wav`, or should a short placeholder tone be generated?
