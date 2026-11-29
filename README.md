@@ -72,6 +72,17 @@ Force the ROM download mode:
 During bring-up it is easiest to keep the device's **Sleep** setting **off**
 (`auto_sleep_s = 0`) and `light_sleep_enable = false` so the port stays usable.
 
+### PWR / BOOT buttons
+
+- **PWR on**: press and hold until the screen refreshes. The press only powers the board
+  until firmware asserts the battery latch (GPIO17).
+- **PWR off**: hold for 2 s. Any recording is finalized, the screen shows **Off**, and the
+  latch (GPIO17) is released when you let go. On USB the board stays powered, so it
+  deep-sleeps instead (wake: PWR or BOOT).
+- **Download mode**: BOOT is only sampled at a real power-on/reset, not on a wake from
+  deep sleep. On battery: power off, then hold BOOT while pressing PWR. On USB: hold BOOT
+  and replug USB (see above).
+
 ### Touch does nothing, or the screen freezes, after enabling PM
 
 Automatic light sleep sleeps the CPU while idle, and the FT6336 INT (GPIO21) is **not**
@@ -117,6 +128,7 @@ MCU, so firmware cannot cap charging at 90% or reliably detect "charging".
 | `recorder` / `player` | 1 | Stream WAV to/from SD (spawned on demand) |
 | `sensor` | 0 | RTC time + SHTC3 + battery, once a minute |
 | `power` | 0 | Idle auto-sleep (deep sleep) |
+| `button` | 0 | PWR long press (2 s) → power off |
 
 ---
 

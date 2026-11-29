@@ -4,7 +4,7 @@
 
 - Waveshare ESP32-S3-Touch-ePaper-1.54 (ESP32-S3-PICO-1-N8R8, 8 MB flash, 8 MB PSRAM): voice recorder with 200x200 1-bit e-paper UI
 - Spec: `docs/SPEC.md` — read relevant section before implementing features
-- ESP-IDF 5.5.x (`idf.py build`, `idf.py -p <port> flash monitor`), target `esp32s3`
+- ESP-IDF 6.1 (min 5.5; `idf.py build`, `idf.py -p <port> flash monitor`), target `esp32s3`
 - LVGL 9.3 via component manager (`main/idf_component.yml`); `managed_components/` is downloaded — never edit
 - Layout:
   - `main/` — `app_main`, LVGL port/flush (`main.cpp`), board pins & constants (`user_config.h`)

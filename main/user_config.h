@@ -29,6 +29,10 @@
 #define BOOT_BUTTON_PIN GPIO_NUM_0
 #define PWR_BUTTON_PIN  GPIO_NUM_18
 #define LED_PIN         GPIO_NUM_3
+#define LED_ON_LEVEL    1
+
+/*PWR button: hold this long to power off*/
+#define PWR_HOLD_OFF_MS 2000
 
 /*Low-power wake-up*/
 #define ext_wakeup_pin_1 GPIO_NUM_0
@@ -51,6 +55,11 @@
 
 /*Codec board name (see components/codec_board/board_cfg.txt)*/
 #define CODEC_BOARD_NAME  "S3_ePaper_1_54"
+
+/*AI agent notifications over USB (docs/AI_AGENT_NOTIFY_PLAN.md)*/
+#define AGENT_CHIME_MIN_INTERVAL_MS 10000
+#define AGENT_SD_WAV_PATH  SD_MOUNT_POINT "/ai_agent_confirmation.wav"
+#define USB_LINK_LINE_MAX  512
 
 /*lvgl init*/
 #define EXAMPLE_LVGL_TICK_PERIOD_MS    5

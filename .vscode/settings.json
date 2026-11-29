@@ -1,5 +1,8 @@
 {
   "idf.currentSetup": "/home/fahmad/.espressif/v6.1/esp-idf",
   "idf.port": "/dev/ttyACM0",
-  "idf.flashType": "UART"
+  "idf.flashType": "UART",
+  "cmake.configureOnOpen": false,
+  "cmake.automaticReconfigure": false,
+  "cmake.generator": "Ninja"
 }

@@ -18,8 +18,6 @@ static const char *TAG = "storage";
 static sdmmc_card_t *s_card = nullptr;
 static SemaphoreHandle_t s_mutex = nullptr;
 
-#define WAV_HDR_SIZE 44
-
 static void write_le16(FILE *f, uint16_t v)
 {
     fputc(v & 0xff, f);
@@ -140,34 +138,83 @@ int storage_list(storage_file_t *out, int max)
     return count;
 }
 
+static uint32_t rd_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint16_t rd_le16(const uint8_t *p)
+{
+    return (uint16_t)(p[0] | (p[1] << 8));
+}
+
 esp_err_t wav_read_info(const char *path, uint32_t *data_bytes, uint32_t *sample_rate,
-                        uint16_t *channels, uint16_t *bits)
+                        uint16_t *channels, uint16_t *bits, uint32_t *data_offset)
 {
     FILE *f = fopen(path, "rb");
     if (!f) {
         return ESP_ERR_NOT_FOUND;
     }
-    uint8_t hdr[WAV_HDR_SIZE];
+    fseek(f, 0, SEEK_END);
+    long fsize = ftell(f);
+    fseek(f, 0, SEEK_SET);
+
     esp_err_t ret = ESP_FAIL;
-    if (fread(hdr, 1, WAV_HDR_SIZE, f) == WAV_HDR_SIZE &&
-        memcmp(hdr, "RIFF", 4) == 0 && memcmp(hdr + 8, "WAVE", 4) == 0) {
-        uint32_t rate;
-        uint16_t ch, bps, fmt;
-        memcpy(&rate, hdr + 24, 4);
-        memcpy(&ch, hdr + 22, 2);
-        memcpy(&bps, hdr + 34, 2);
-        memcpy(&fmt, hdr + 20, 2);
-        uint32_t bytes;
-        memcpy(&bytes, hdr + 40, 4);
-        if (fmt == 1 && bps == 16 && ch >= 1 && ch <= 2) {
-            if (data_bytes) *data_bytes = bytes;
+    uint8_t hdr[12];
+    if (fsize < 12 || fread(hdr, 1, 12, f) != 12 ||
+        memcmp(hdr, "RIFF", 4) != 0 || memcmp(hdr + 8, "WAVE", 4) != 0) {
+        fclose(f);
+        return ESP_FAIL;
+    }
+
+    bool have_fmt = false;
+    uint16_t fmt = 0, ch = 0, bps = 0;
+    uint32_t rate = 0;
+    long pos = 12;
+    while (pos + 8 <= fsize) {
+        uint8_t ck[8];
+        fseek(f, pos, SEEK_SET);
+        if (fread(ck, 1, 8, f) != 8) {
+            break;
+        }
+        uint32_t len = rd_le32(ck + 4);
+        long body = pos + 8;
+        if (memcmp(ck, "fmt ", 4) == 0 && len >= 16) {
+            uint8_t fb[26] = {};
+            size_t want = len >= sizeof(fb) ? sizeof(fb) : len;
+            if (fread(fb, 1, want, f) != want) {
+                break;
+            }
+            fmt = rd_le16(fb);
+            ch = rd_le16(fb + 2);
+            rate = rd_le32(fb + 4);
+            bps = rd_le16(fb + 14);
+            /* WAVE_FORMAT_EXTENSIBLE: sub-format GUID starts with the real tag */
+            if (fmt == 0xFFFE && want >= 26) {
+                fmt = rd_le16(fb + 24);
+            }
+            have_fmt = true;
+        } else if (memcmp(ck, "data", 4) == 0) {
+            if (!have_fmt) {
+                break;
+            }
+            if (fmt != 1 || bps != 16 || ch < 1 || ch > 2 || rate == 0) {
+                ret = ESP_ERR_NOT_SUPPORTED;
+                break;
+            }
+            uint32_t avail = (uint32_t)(fsize - body);
+            if (len > avail) {
+                len = avail; /* truncated or unfinalized file */
+            }
+            if (data_bytes) *data_bytes = len;
             if (sample_rate) *sample_rate = rate;
             if (channels) *channels = ch;
             if (bits) *bits = bps;
+            if (data_offset) *data_offset = (uint32_t)body;
             ret = ESP_OK;
-        } else {
-            ret = ESP_ERR_NOT_SUPPORTED;
+            break;
         }
+        pos = body + (long)len + (len & 1);
     }
     fclose(f);
     return ret;

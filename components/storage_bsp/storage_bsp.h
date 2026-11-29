@@ -33,8 +33,9 @@ int storage_list(storage_file_t *out, int max);
 void wav_write_header(FILE *f, uint32_t sample_rate, uint16_t channels, uint16_t bits);
 void wav_finalize(FILE *f, uint32_t data_bytes);
 
+/* Walks the RIFF chunks; data_offset (may be NULL) is where the PCM data starts. */
 esp_err_t wav_read_info(const char *path, uint32_t *data_bytes, uint32_t *sample_rate,
-                        uint16_t *channels, uint16_t *bits);
+                        uint16_t *channels, uint16_t *bits, uint32_t *data_offset);
 
 /* Build "REC_YYYYMMDD_HHMMSS.wav"; falls back to "REC_nnnn.wav" via seq. */
 void storage_recording_name(char *out, size_t out_len, const struct tm *t, int seq);

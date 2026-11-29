@@ -11,6 +11,7 @@
 #include "app_state.h"
 #include "settings.h"
 #include "ui_pages.h"
+#include "usb_link.h"
 #include "user_config.h"
 
 #include "freertos/FreeRTOS.h"
@@ -23,6 +24,7 @@
 #include "esp_sleep.h"
 #include "esp_timer.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -47,19 +49,49 @@ static volatile bool s_rec_lowbat;
 static int s_rec_seq = 1;
 
 /* playback state */
+typedef struct {
+    char path[320];
+    uint32_t bytes;
+    uint32_t rate;
+    uint32_t offset;
+    uint16_t ch;
+    bool chime;
+} play_req_t;
+
 static FILE *s_play_file;
-static char s_play_path[320];
-static char s_play_name[STORAGE_NAME_LEN];
-static uint32_t s_play_bytes;
-static uint32_t s_play_rate;
-static uint16_t s_play_ch;
+static play_req_t s_play;         /* owned by player_task while APP_PLAYING */
+static play_req_t s_chime_next;   /* chime queued behind a user file */
+static bool s_chime_pending;      /* guarded by the app_state lock */
 static volatile bool s_play_stop;
+
+/* agent alert */
+static esp_timer_handle_t s_led_timer;
+static uint8_t s_led_toggles;
+static int64_t s_last_alert_ms = INT64_MIN / 2;
 
 static void app_task(void *arg);
 static void sensor_task(void *arg);
 static void power_task(void *arg);
 static void recorder_task(void *arg);
 static void player_task(void *arg);
+
+static void led_timer_cb(void *arg)
+{
+    if (s_led_toggles == 0) {
+        gpio_set_level(LED_PIN, !LED_ON_LEVEL);
+        esp_timer_stop(s_led_timer);
+        return;
+    }
+    s_led_toggles--;
+    gpio_set_level(LED_PIN, (s_led_toggles & 1) ? LED_ON_LEVEL : !LED_ON_LEVEL);
+}
+
+static void led_blink3(void)
+{
+    esp_timer_stop(s_led_timer);
+    s_led_toggles = 6;
+    esp_timer_start_periodic(s_led_timer, 150 * 1000);
+}
 
 static const char *base_name(const char *path)
 {
@@ -96,8 +128,22 @@ static void audio_power_end(void)
 
 void user_app_init(void)
 {
+    /* Drive the latch high before releasing the deep-sleep pad hold, so GPIO17
+     * never glitches low (that would cut battery power). */
     board_div.VBAT_POWER_ON();
+    rtc_gpio_hold_dis((gpio_num_t)VBAT_PWR_PIN);
     board_div.POWEER_EPD_ON();
+
+    /* ext1 wake leaves the buttons muxed to RTC IO; hand them back to GPIO. */
+    rtc_gpio_deinit(BOOT_BUTTON_PIN);
+    rtc_gpio_deinit(PWR_BUTTON_PIN);
+    gpio_config_t btn = {};
+    btn.pin_bit_mask = 1ULL << PWR_BUTTON_PIN;
+    btn.mode = GPIO_MODE_INPUT;
+    btn.pull_up_en = GPIO_PULLUP_ENABLE;
+    btn.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    btn.intr_type = GPIO_INTR_DISABLE;
+    ESP_ERROR_CHECK(gpio_config(&btn));
 
     /* DFS only: CPU scales down to 80 MHz when idle. Light sleep stays off
      * because the FT6336 INT is not a wake source (touch would be ignored) and
@@ -120,6 +166,21 @@ void user_app_init(void)
 
     settings_init();
     app_state_init();
+
+    gpio_config_t led = {};
+    led.pin_bit_mask = 1ULL << LED_PIN;
+    led.mode = GPIO_MODE_OUTPUT;
+    ESP_ERROR_CHECK(gpio_config(&led));
+    gpio_set_level(LED_PIN, !LED_ON_LEVEL);
+    esp_timer_create_args_t ta = {};
+    ta.callback = led_timer_cb;
+    ta.name = "led";
+    ESP_ERROR_CHECK(esp_timer_create(&ta, &s_led_timer));
+
+    esp_err_t usb = usb_link_init();
+    if (usb != ESP_OK) {
+        ESP_LOGW(TAG, "usb_link: %s", esp_err_to_name(usb));
+    }
 
     custom_lcd_spi_t cfg = {};
     cfg.cs = EPD_CS_PIN;
@@ -295,65 +356,60 @@ static void stop_recording(void)
 
 /* --------------------------- playback --------------------------- */
 
+static esp_err_t load_req(const char *path, bool chime, play_req_t *r)
+{
+    uint32_t bytes = 0, rate = 0, off = 0;
+    uint16_t ch = 0, bits = 0;
+    storage_lock();
+    esp_err_t ret = wav_read_info(path, &bytes, &rate, &ch, &bits, &off);
+    storage_unlock();
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    strlcpy(r->path, path, sizeof(r->path));
+    r->bytes = bytes;
+    r->rate = rate;
+    r->ch = ch;
+    r->offset = off;
+    r->chime = chime;
+    return ESP_OK;
+}
+
 static void start_playback(const char *path)
 {
     if (app_state_state() != APP_IDLE) {
         return;
     }
-
-    uint32_t bytes = 0, rate = 0;
-    uint16_t ch = 0, bits = 0;
-    storage_lock();
-    esp_err_t ret = wav_read_info(path, &bytes, &rate, &ch, &bits);
-    storage_unlock();
-    if (ret != ESP_OK) {
+    play_req_t r = {};
+    if (load_req(path, false, &r) != ESP_OK) {
         app_state_set_status("Unsupported");
         return;
     }
-
-    strncpy(s_play_path, path, sizeof(s_play_path) - 1);
-    s_play_path[sizeof(s_play_path) - 1] = '\0';
-    strncpy(s_play_name, base_name(path), sizeof(s_play_name) - 1);
-    s_play_name[sizeof(s_play_name) - 1] = '\0';
-    s_play_bytes = bytes;
-    s_play_rate = rate;
-    s_play_ch = ch;
+    s_play = r;
     s_play_stop = false;
 
     app_snapshot_t *s = app_state_begin();
     s->state = APP_PLAYING;
-    strncpy(s->rec_name, s_play_name, sizeof(s->rec_name) - 1);
-    s->rec_name[sizeof(s->rec_name) - 1] = '\0';
+    strlcpy(s->rec_name, base_name(path), sizeof(s->rec_name));
     app_state_commit();
 
     xTaskCreatePinnedToCore(player_task, "player", 6 * 1024, nullptr, 5, nullptr, 1);
 }
 
-static void player_task(void *arg)
+static void play_one(uint8_t *buf)
 {
-    uint8_t *buf = (uint8_t *)heap_caps_malloc(PLAY_CHUNK, MALLOC_CAP_SPIRAM);
-    if (buf) {
-        storage_lock();
-        s_play_file = fopen(s_play_path, "rb");
-        storage_unlock();
-        if (!s_play_file) {
-            free(buf);
-        } else if (audio_power_begin() != ESP_OK) {
+    storage_lock();
+    s_play_file = fopen(s_play.path, "rb");
+    storage_unlock();
+    if (!s_play_file) {
+        return;
+    }
+    if (audio_power_begin() == ESP_OK) {
+        if (audio_play_begin(s_play.rate, s_play.ch, settings()->volume) == ESP_OK) {
             storage_lock();
-            fclose(s_play_file);
+            fseek(s_play_file, (long)s_play.offset, SEEK_SET);
             storage_unlock();
-            s_play_file = nullptr;
-            free(buf);
-        } else if (audio_play_begin(s_play_rate, s_play_ch, settings()->volume) != ESP_OK) {
-            audio_power_end();
-            storage_lock();
-            fclose(s_play_file);
-            storage_unlock();
-            s_play_file = nullptr;
-            free(buf);
-        } else {
-            fseek(s_play_file, 44, SEEK_SET);
-            uint32_t remaining = s_play_bytes;
+            uint32_t remaining = s_play.bytes;
             while (!s_play_stop && remaining > 0) {
                 size_t want = remaining > PLAY_CHUNK ? PLAY_CHUNK : remaining;
                 storage_lock();
@@ -368,18 +424,39 @@ static void player_task(void *arg)
                 remaining -= rd;
             }
             audio_play_end();
-            audio_power_end();
-            storage_lock();
-            fclose(s_play_file);
-            storage_unlock();
-            s_play_file = nullptr;
-            free(buf);
+        }
+        audio_power_end();
+    }
+    storage_lock();
+    fclose(s_play_file);
+    storage_unlock();
+    s_play_file = nullptr;
+}
+
+static void player_task(void *arg)
+{
+    uint8_t *buf = (uint8_t *)heap_caps_malloc(PLAY_CHUNK, MALLOC_CAP_SPIRAM);
+    for (;;) {
+        if (buf) {
+            play_one(buf);
+        }
+        /* A chime queued while a user file played runs next; deciding under
+         * the app_state lock keeps play_chime() from racing the IDLE switch. */
+        app_snapshot_t *s = app_state_begin();
+        bool again = s_chime_pending && buf;
+        s_chime_pending = false;
+        if (again) {
+            s_play = s_chime_next;
+            s_play_stop = false;
+        } else {
+            s->state = APP_IDLE;
+        }
+        app_state_commit();
+        if (!again) {
+            break;
         }
     }
-
-    app_snapshot_t *s = app_state_begin();
-    s->state = APP_IDLE;
-    app_state_commit();
+    free(buf);
     app_state_set_status("Ready");
     vTaskDelete(nullptr);
 }
@@ -387,6 +464,54 @@ static void player_task(void *arg)
 static void stop_playback(void)
 {
     s_play_stop = true;
+}
+
+/* --------------------------- agent chime ------------------------- */
+
+/* Interlock (plan 3.4): never touch a recording; replace a user file; skip if
+ * the chime is already playing. Rate-limited, chime and LED alike. */
+static void play_chime(void)
+{
+    int64_t now = esp_timer_get_time() / 1000;
+    if (now - s_last_alert_ms < AGENT_CHIME_MIN_INTERVAL_MS) {
+        return;
+    }
+    s_last_alert_ms = now;
+
+    if (app_state_state() == APP_RECORDING) {
+        led_blink3();
+        return;
+    }
+    if (!settings()->agent_sound) {
+        return;
+    }
+    play_req_t r = {};
+    esp_err_t err = storage_mounted() ? load_req(AGENT_SD_WAV_PATH, true, &r) : ESP_ERR_INVALID_STATE;
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "chime %s unavailable: %s", AGENT_SD_WAV_PATH, esp_err_to_name(err));
+        led_blink3();
+        return;
+    }
+
+    bool start = false;
+    app_snapshot_t *s = app_state_begin();
+    if (s->state == APP_IDLE) {
+        s_play = r;
+        s_play_stop = false;
+        s->state = APP_PLAYING;
+        start = true;
+    } else if (s->state == APP_PLAYING && !s_play.chime) {
+        s_chime_next = r;
+        s_chime_pending = true;
+        s_play_stop = true;
+    } else if (s->state == APP_RECORDING) {
+        led_blink3();
+    }
+    app_state_commit();
+
+    if (start) {
+        xTaskCreatePinnedToCore(player_task, "player", 6 * 1024, nullptr, 5, nullptr, 1);
+    }
 }
 
 /* ---------------------------- app task --------------------------- */
@@ -403,6 +528,12 @@ static void app_task(void *arg)
         case EVT_REC_STOP: stop_recording(); break;
         case EVT_PLAY_START: start_playback(e.path); break;
         case EVT_PLAY_STOP: stop_playback(); break;
+        case EVT_AGENT_NOTIFY:
+            if (e.arg != AGENT_IDLE) {
+                play_chime();
+            }
+            break;
+        case EVT_AGENT_DISMISS: usb_link_send_dismissed(e.path); break;
         default: break;
         }
     }
@@ -503,7 +634,8 @@ static void power_task(void *arg)
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(1000));
         app_settings_t *cfg = settings();
-        if (cfg->auto_sleep_s == 0 || app_state_state() != APP_IDLE) {
+        /* Deep sleep would drop USB and the notifier port with it. */
+        if (cfg->auto_sleep_s == 0 || app_state_state() != APP_IDLE || usb_link_connected()) {
             last_activity = app_state_last_activity_ms();
             continue;
         }
@@ -515,6 +647,90 @@ static void power_task(void *arg)
     }
 }
 
+/* --------------------------- power button ------------------------- */
+
+static bool pwr_pressed(void)
+{
+    return gpio_get_level(PWR_BUTTON_PIN) == 0;
+}
+
+static bool wait_state(app_state_t want, uint32_t timeout_ms)
+{
+    for (uint32_t t = 0; t < timeout_ms; t += 50) {
+        if (app_state_state() == want) {
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    return app_state_state() == want;
+}
+
+static void power_off(void)
+{
+    ESP_LOGI(TAG, "Power off requested");
+    app_state_t st = app_state_state();
+    if (st == APP_RECORDING) {
+        stop_recording();
+    } else if (st == APP_PLAYING) {
+        stop_playback();
+    }
+    if (st == APP_RECORDING || st == APP_PLAYING) {
+        if (!wait_state(APP_IDLE, 5000)) {
+            ESP_LOGW(TAG, "audio did not stop in time");
+        }
+    }
+
+    app_state_set_state(APP_POWER_OFF);
+    for (uint32_t t = 0; t < 5000 && !ui_pages_off_drawn(); t += 50) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    driver->EPD_Shutdown();
+    board_div.POWEER_EPD_OFF();
+    board_div.POWEER_Audio_OFF();
+
+    /* The PWR button itself feeds the rail while held: power only drops on release. */
+    while (pwr_pressed()) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    vTaskDelay(pdMS_TO_TICKS(50));
+    board_div.VBAT_POWER_OFF();
+    vTaskDelay(pdMS_TO_TICKS(1000));
+
+    /* Still running: USB is powering the board. Sleep until a button press. */
+    ESP_LOGI(TAG, "External power present, deep sleep instead");
+    uint64_t mask = (1ULL << BOOT_BUTTON_PIN) | (1ULL << PWR_BUTTON_PIN);
+    rtc_gpio_pullup_en(BOOT_BUTTON_PIN);
+    rtc_gpio_pulldown_dis(BOOT_BUTTON_PIN);
+    rtc_gpio_pullup_en(PWR_BUTTON_PIN);
+    rtc_gpio_pulldown_dis(PWR_BUTTON_PIN);
+    esp_sleep_enable_ext1_wakeup(mask, ESP_EXT1_WAKEUP_ANY_LOW);
+    esp_deep_sleep_start();
+}
+
+static void button_task(void *arg)
+{
+    /* Arm only after a release: the press that powered on or woke the board
+     * must not count as a power-off hold. */
+    bool armed = false;
+    uint32_t held_ms = 0;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+        if (!pwr_pressed()) {
+            armed = true;
+            held_ms = 0;
+            continue;
+        }
+        if (!armed) {
+            continue;
+        }
+        app_state_note_activity();
+        held_ms += 50;
+        if (held_ms >= PWR_HOLD_OFF_MS) {
+            power_off();
+        }
+    }
+}
+
 /* ----------------------------- start ----------------------------- */
 
 void user_app_start(void)
@@ -522,4 +738,5 @@ void user_app_start(void)
     xTaskCreatePinnedToCore(app_task, "app", 5 * 1024, nullptr, 5, nullptr, 1);
     xTaskCreatePinnedToCore(sensor_task, "sensor", 4 * 1024, nullptr, 3, nullptr, 0);
     xTaskCreatePinnedToCore(power_task, "power", 3 * 1024, nullptr, 2, nullptr, 0);
+    xTaskCreatePinnedToCore(button_task, "button", 3 * 1024, nullptr, 3, nullptr, 0);
 }
