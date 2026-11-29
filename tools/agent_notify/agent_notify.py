@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Send AI agent notifications to the ESP32-S3 e-paper board over USB CDC.
 
+example: python3 agent_notify.py -v notify --agent claude --kind permission --title Bash --msg 'Run `rm -rf build`? Testing the confirmation'
+
 See docs/AI_AGENT_NOTIFY_PLAN.md. Never blocks the agent: any failure exits 0
 (use -v to see why).
 """
@@ -39,6 +41,7 @@ def find_port(explicit):
 
 def open_port(port):
     import serial
+
     # RTS=1 with DTR=0 resets the chip (esptool auto-reset on USB-Serial/JTAG).
     # The OS raises both lines on open and pyserial then applies DTR before RTS,
     # so DTR stays high until RTS is low, then drops.
