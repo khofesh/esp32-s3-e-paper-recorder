@@ -14,6 +14,7 @@ idf_component_register(
   audio_bsp
   app_state
   settings
+  usb_link
   esp_driver_gpio
   esp_hw_support
   esp_pm

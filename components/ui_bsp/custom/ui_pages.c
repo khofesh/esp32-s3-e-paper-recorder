@@ -27,7 +27,7 @@
 
 /* ---- Home ---- */
 static lv_obj_t *s_page[4];
-static lv_obj_t *s_home_time, *s_home_date, *s_home_temp, *s_home_batt;
+static lv_obj_t *s_home_time, *s_home_date, *s_home_temp, *s_home_batt, *s_home_badge;
 
 /* ---- Record ---- */
 static lv_obj_t *s_rec_symbol, *s_rec_status, *s_rec_name;
@@ -55,6 +55,11 @@ static rtc_datetime_t s_time_edit;
 /* ---- Bottom bar ---- */
 static lv_obj_t *s_slot[4];
 static lv_obj_t *s_slot_txt[4];
+
+/* ---- Agent confirmation overlay ---- */
+static lv_obj_t *s_agent, *s_agent_hdr, *s_agent_time, *s_agent_pending;
+static lv_obj_t *s_agent_kind, *s_agent_title, *s_agent_msg, *s_agent_proj;
+static bool s_agent_shown;
 
 /* ---- Power-off screen ---- */
 static lv_obj_t *s_off;
@@ -97,6 +102,27 @@ static void ui_set_text(lv_obj_t *obj, const char *text)
     if (cur == NULL || strcmp(cur, text) != 0) {
         lv_label_set_text(obj, text);
     }
+}
+
+static void set_hidden(lv_obj_t *obj, bool hidden)
+{
+    if (lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN) != hidden) {
+        if (hidden) {
+            lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_remove_flag(obj, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+}
+
+static void upper_copy(char *dst, size_t n, const char *src)
+{
+    size_t i = 0;
+    for (; src[i] && i + 1 < n; i++) {
+        char c = src[i];
+        dst[i] = (c >= 'a' && c <= 'z') ? (char)(c - 'a' + 'A') : c;
+    }
+    dst[i] = '\0';
 }
 
 static lv_obj_t *make_button(lv_obj_t *parent, const lv_font_t *font)
@@ -224,6 +250,14 @@ static void refresh_home(void)
 
     snprintf(buf, sizeof(buf), "%d%%", (int)s.battery);
     ui_set_text(s_home_batt, buf);
+
+    if (s.agent.idle_badge) {
+        char name[AGENT_NAME_LEN];
+        upper_copy(name, sizeof(name), s.agent.idle_agent[0] ? s.agent.idle_agent : "agent");
+        snprintf(buf, sizeof(buf), "%s " LV_SYMBOL_OK, name);
+        ui_set_text(s_home_badge, buf);
+    }
+    set_hidden(s_home_badge, !s.agent.idle_badge);
 }
 
 /* ---------------- record ---------------- */
@@ -323,7 +357,7 @@ static void file_row_clicked(lv_event_t *e)
     uint32_t data_bytes = 0, rate = 0;
     uint16_t ch = 0, bits = 0;
     storage_lock();
-    esp_err_t ret = wav_read_info(s_player_path, &data_bytes, &rate, &ch, &bits);
+    esp_err_t ret = wav_read_info(s_player_path, &data_bytes, &rate, &ch, &bits, NULL);
     storage_unlock();
     char info[48];
     if (ret == ESP_OK) {
@@ -395,12 +429,12 @@ static void refresh_player(void)
 
 typedef enum {
     SI_TIME, SI_TZ, SI_HOUR12, SI_TEMPUNIT, SI_TEMPOFF, SI_FULLREF, SI_RATE,
-    SI_MICGAIN, SI_VOLUME, SI_SLEEP, SI_SD, SI_BATT, SI_ABOUT, SI_COUNT
+    SI_MICGAIN, SI_VOLUME, SI_SLEEP, SI_AGENT, SI_SD, SI_BATT, SI_ABOUT, SI_COUNT
 } si_t;
 
 static const char *const s_si_name[SI_COUNT] = {
     "Set time", "Timezone", "12h/24h", "Temp unit", "Temp offset", "Full refresh",
-    "Sample rate", "Mic gain", "Volume", "Auto sleep", "SD card", "Battery", "About"
+    "Sample rate", "Mic gain", "Volume", "Auto sleep", "Agent sound", "SD card", "Battery", "About"
 };
 
 static bool si_readonly(int i)
@@ -434,6 +468,7 @@ static void si_value(int i, char *buf, size_t n)
         if (cfg->auto_sleep_s == 0) snprintf(buf, n, "off");
         else snprintf(buf, n, "%ds", cfg->auto_sleep_s);
         break;
+    case SI_AGENT: snprintf(buf, n, "%s", cfg->agent_sound ? "on" : "off"); break;
     case SI_SD: {
         uint64_t total = 0, free = 0;
         if (storage_mounted() && esp_vfs_fat_info(SD_MOUNT_POINT, &total, &free) == ESP_OK) {
@@ -492,6 +527,7 @@ static void si_adjust(int i, int dir)
                                           : (cfg->tz_offset <= -12 ? 14 : cfg->tz_offset - 1));
         break;
     case SI_HOUR12: cfg->hour12 = !cfg->hour12; break;
+    case SI_AGENT: cfg->agent_sound = !cfg->agent_sound; break;
     case SI_TEMPUNIT: cfg->temp_f = !cfg->temp_f; break;
     case SI_TEMPOFF:
         cfg->temp_offset = (int8_t)(cfg->temp_offset + dir);
@@ -691,6 +727,14 @@ static void build_home(void)
     lv_obj_align(s_home_temp, LV_ALIGN_TOP_MID, 0, 104);
     s_home_batt = make_label(s_page[0], &lv_font_montserrat_14, lv_color_black());
     lv_obj_align(s_home_batt, LV_ALIGN_TOP_RIGHT, -4, 4);
+
+    s_home_badge = make_label(s_page[0], &lv_font_montserrat_12, lv_color_white());
+    lv_obj_set_style_bg_color(s_home_badge, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_home_badge, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_hor(s_home_badge, 3, 0);
+    lv_obj_set_style_pad_ver(s_home_badge, 1, 0);
+    lv_obj_align(s_home_badge, LV_ALIGN_TOP_LEFT, 4, 4);
+    lv_obj_add_flag(s_home_badge, LV_OBJ_FLAG_HIDDEN);
 }
 
 static void build_record(void)
@@ -870,6 +914,107 @@ static void build_bar(void)
     }
 }
 
+static void agent_dismiss_clicked(lv_event_t *e)
+{
+    (void)e;
+    char id[AGENT_ID_LEN] = {0};
+    if (app_state_agent_dismiss(id, sizeof(id))) {
+        app_state_post(EVT_AGENT_DISMISS, id);
+    }
+}
+
+static void build_agent(void)
+{
+    s_agent = make_container(lv_layer_top(), 0, 0, EPD_WIDTH, EPD_HEIGHT);
+    lv_obj_add_flag(s_agent, LV_OBJ_FLAG_CLICKABLE); /* swallow touches meant for the page below */
+
+    s_agent_hdr = make_label(s_agent, &lv_font_montserrat_14, lv_color_black());
+    lv_obj_set_pos(s_agent_hdr, 4, 3);
+    lv_label_set_long_mode(s_agent_hdr, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_width(s_agent_hdr, 96);
+    s_agent_time = make_label(s_agent, &lv_font_montserrat_14, lv_color_black());
+    lv_obj_align(s_agent_time, LV_ALIGN_TOP_RIGHT, -40, 3);
+    s_agent_pending = make_label(s_agent, &lv_font_montserrat_14, lv_color_black());
+    lv_obj_align(s_agent_pending, LV_ALIGN_TOP_RIGHT, -4, 3);
+
+    lv_obj_t *line = make_container(s_agent, 0, 21, EPD_WIDTH, 2);
+    lv_obj_set_style_bg_color(line, lv_color_black(), 0);
+
+    s_agent_kind = make_label(s_agent, &lv_font_montserrat_20, lv_color_black());
+    lv_obj_set_pos(s_agent_kind, 4, 25);
+    s_agent_title = make_label(s_agent, &lv_font_montserrat_16, lv_color_black());
+    lv_obj_set_pos(s_agent_title, 4, 48);
+    lv_label_set_long_mode(s_agent_title, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_width(s_agent_title, EPD_WIDTH - 8);
+    s_agent_msg = make_label(s_agent, &lv_font_montserrat_16, lv_color_black());
+    lv_obj_set_pos(s_agent_msg, 4, 66);
+    lv_label_set_long_mode(s_agent_msg, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_size(s_agent_msg, EPD_WIDTH - 8, 70); /* 4 lines */
+    s_agent_proj = make_label(s_agent, &lv_font_montserrat_12, lv_color_black());
+    lv_obj_set_pos(s_agent_proj, 4, 137);
+    lv_label_set_long_mode(s_agent_proj, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_width(s_agent_proj, EPD_WIDTH - 8);
+
+    lv_obj_t *btn = make_button(s_agent, &lv_font_montserrat_20);
+    lv_obj_set_pos(btn, 0, BAR_Y);
+    lv_obj_set_size(btn, EPD_WIDTH, BAR_H);
+    lv_obj_set_style_radius(btn, 0, 0);
+    lv_obj_t *bl = make_label(btn, &lv_font_montserrat_20, lv_color_black());
+    ui_set_text(bl, "DISMISS");
+    lv_obj_center(bl);
+    lv_obj_add_event_cb(btn, agent_dismiss_clicked, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_add_flag(s_agent, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void render_agent(const agent_notice_t *n)
+{
+    char buf[AGENT_MSG_LEN];
+    upper_copy(buf, AGENT_NAME_LEN, n->agent[0] ? n->agent : "agent");
+    ui_set_text(s_agent_hdr, buf);
+    if (n->hour >= 0) {
+        int h = n->hour;
+        if (settings()->hour12) {
+            h %= 12;
+            if (h == 0) h = 12;
+        }
+        snprintf(buf, sizeof(buf), "%02d:%02d", h, n->minute);
+    } else {
+        snprintf(buf, sizeof(buf), "--:--");
+    }
+    ui_set_text(s_agent_time, buf);
+    if (n->pending > 0) {
+        snprintf(buf, sizeof(buf), "+%d", n->pending);
+    } else {
+        buf[0] = '\0';
+    }
+    ui_set_text(s_agent_pending, buf);
+    ui_set_text(s_agent_kind, n->kind == AGENT_QUESTION ? "QUESTION" : "PERMISSION");
+    ui_set_text(s_agent_title, n->title);
+    ui_set_text(s_agent_msg, n->msg);
+    ui_set_text(s_agent_proj, n->proj);
+}
+
+/* Overlay sits on lv_layer_top above every page and the bar; the page below is
+ * never switched, so hiding it returns to where the user was. */
+static void poll_agent(void)
+{
+    app_snapshot_t s;
+    app_state_read(&s);
+    const agent_notice_t *n = &s.agent.notice;
+    if (n->active) {
+        render_agent(n);
+        if (!s_agent_shown) {
+            set_hidden(s_agent, false);
+            s_agent_shown = true;
+        }
+    } else if (s_agent_shown) {
+        set_hidden(s_agent, true);
+        s_agent_shown = false;
+        refresh_page(s_page_idx);
+    }
+}
+
 static void build_off(void)
 {
     s_off = make_container(lv_layer_top(), 0, 0, EPD_WIDTH, EPD_HEIGHT);
@@ -934,6 +1079,7 @@ void ui_pages_init(void)
     build_files();
     build_settings();
     build_bar();
+    build_agent();
     build_off();
 
     lv_indev_t *indev = lv_indev_create();
@@ -971,6 +1117,8 @@ void ui_pages_poll(void)
     }
     s_last_version = v;
     s_last_state = st;
+
+    poll_agent();
 
     if (s_page_idx == 0) {
         refresh_home();

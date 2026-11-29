@@ -23,6 +23,7 @@ static void settings_defaults(void)
     s_cfg.mic_gain = 45;
     s_cfg.volume = 80;
     s_cfg.auto_sleep_s = 30;
+    s_cfg.agent_sound = true;
 }
 
 void settings_init(void)
@@ -43,10 +44,14 @@ void settings_init(void)
     if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) {
         return;
     }
-    app_settings_t loaded;
-    size_t len = sizeof(loaded);
-    if (nvs_get_blob(h, NVS_KEY, &loaded, &len) == ESP_OK && len == sizeof(loaded)) {
-        s_cfg = loaded;
+    /* Fields are only ever appended: a shorter blob from older firmware keeps
+     * the defaults for the new tail. */
+    size_t len = 0;
+    if (nvs_get_blob(h, NVS_KEY, nullptr, &len) == ESP_OK && len > 0 && len <= sizeof(s_cfg)) {
+        app_settings_t loaded = s_cfg;
+        if (nvs_get_blob(h, NVS_KEY, &loaded, &len) == ESP_OK) {
+            s_cfg = loaded;
+        }
     }
     nvs_close(h);
 }

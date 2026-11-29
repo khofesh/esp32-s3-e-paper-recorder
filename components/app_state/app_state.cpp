@@ -79,8 +79,14 @@ void app_state_set_status(const char *fmt, ...)
 
 bool app_state_post(app_event_type_t type, const char *path)
 {
+    return app_state_post_arg(type, 0, path);
+}
+
+bool app_state_post_arg(app_event_type_t type, int32_t arg, const char *path)
+{
     app_event_t e = {};
     e.type = type;
+    e.arg = arg;
     if (path) {
         strncpy(e.path, path, sizeof(e.path) - 1);
     }
@@ -100,4 +106,69 @@ void app_state_note_activity(void)
 uint64_t app_state_last_activity_ms(void)
 {
     return s_activity_ms;
+}
+
+void app_state_agent_notify(const agent_notice_t *n)
+{
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    agent_state_t *a = &s_snap.agent;
+    if (n->kind == AGENT_IDLE) {
+        a->idle_badge = true;
+        strlcpy(a->idle_id, n->id, sizeof(a->idle_id));
+        strlcpy(a->idle_agent, n->agent, sizeof(a->idle_agent));
+    } else {
+        uint8_t pending = 0;
+        if (a->notice.active && strcmp(a->notice.id, n->id) != 0) {
+            pending = a->notice.pending < 99 ? a->notice.pending + 1 : 99;
+        } else if (a->notice.active) {
+            pending = a->notice.pending;
+        }
+        a->notice = *n;
+        a->notice.active = true;
+        a->notice.pending = pending;
+        a->notice.hour = s_snap.home_valid ? (int8_t)s_snap.hour : -1;
+        a->notice.minute = s_snap.home_valid ? (int8_t)s_snap.minute : -1;
+        a->idle_badge = false;
+    }
+    s_version++;
+    xSemaphoreGive(s_mutex);
+}
+
+bool app_state_agent_clear(const char *id)
+{
+    bool all = (id == NULL || id[0] == '\0');
+    bool changed = false;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    agent_state_t *a = &s_snap.agent;
+    if (a->notice.active && (all || strcmp(a->notice.id, id) == 0)) {
+        a->notice.active = false;
+        a->notice.pending = 0;
+        changed = true;
+    }
+    if (a->idle_badge && (all || strcmp(a->idle_id, id) == 0)) {
+        a->idle_badge = false;
+        changed = true;
+    }
+    if (changed) {
+        s_version++;
+    }
+    xSemaphoreGive(s_mutex);
+    return changed;
+}
+
+bool app_state_agent_dismiss(char *id_out, size_t id_len)
+{
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    agent_notice_t *n = &s_snap.agent.notice;
+    bool was = n->active;
+    if (was) {
+        n->active = false;
+        n->pending = 0;
+        if (id_out && id_len) {
+            strlcpy(id_out, n->id, id_len);
+        }
+        s_version++;
+    }
+    xSemaphoreGive(s_mutex);
+    return was;
 }

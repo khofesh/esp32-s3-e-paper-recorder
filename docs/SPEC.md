@@ -171,6 +171,7 @@ Scrollable list, same ▲ / ▼ buttons. Tapping an item opens an inline editor 
 | Mic gain | ES8311 ADC gain |
 | Speaker volume | |
 | Auto-sleep timeout | Idle time before sleeping |
+| Agent sound | Chime on AI agent notices, on/off (section 13) |
 | SD card info | Capacity, free space (read only) |
 | Battery | Voltage and % (read only) |
 | About | Firmware version, hardware version |
@@ -190,6 +191,7 @@ Not recommended in v1: "Format SD card" (destructive, easy to mis-tap on a 200 p
 | `ui` | 0 | medium | LVGL tick + e-paper flush (blocking) |
 | `input` | 0 | medium | Touch interrupt -> events |
 | `sensor` | 0 | low | SHTC3 + RTC + battery sampling |
+| `usb_link` | 0 | 3 | USB-Serial/JTAG line protocol for agent notices (section 13), 4 KB stack |
 
 Audio and SD work is pinned away from the UI task because an e-paper refresh blocks for 0.3 to 2 s.
 
@@ -197,10 +199,10 @@ Audio and SD work is pinned away from the UI task because an e-paper refresh blo
 - Global app state machine: `IDLE`, `RECORDING`, `PLAYING`, `SLEEPING`.
 - `isRecording` derived from state, not a separate flag.
 - Interlock: one codec, so **no playback while recording and no recording while playing**. A tap on the disabled action is ignored with a status message.
-- UI communicates with services via an event queue (`EVT_TOUCH`, `EVT_REC_START`, `EVT_REC_STOP`, `EVT_PLAY_DONE`, `EVT_SD_ERROR`, `EVT_MINUTE_TICK`).
+- UI communicates with services via an event queue (`EVT_TOUCH`, `EVT_REC_START`, `EVT_REC_STOP`, `EVT_PLAY_DONE`, `EVT_SD_ERROR`, `EVT_MINUTE_TICK`). Agent notices add `EVT_AGENT_NOTIFY`, `EVT_AGENT_CLEAR`, `EVT_AGENT_DISMISS` (section 13).
 
 ### Modules
-`board_power`, `epd_display`, `touch`, `rtc`, `sensors`, `battery`, `audio_codec`, `wav`, `storage`, `settings` (NVS), `ui_pages`, `app_state`.
+`board_power`, `epd_display`, `touch`, `rtc`, `sensors`, `battery`, `audio_codec`, `wav`, `storage`, `settings` (NVS), `ui_pages`, `app_state`, `usb_link`.
 
 ---
 
@@ -260,6 +262,7 @@ Audio and SD work is pinned away from the UI task because an e-paper refresh blo
 - Battery low (<10%): stop recording cleanly, show warning.
 - PWR hold 2 s (implemented): finalize recording / stop playback, draw `Off`, shut the panel down, release the battery latch (GPIO17) when the button is let go. If still powered (USB), deep sleep with PWR/BOOT wake. The press that powers on or wakes the board is ignored until the button is released once.
 - The deep-sleep pad hold on GPIO17 is released at boot (after driving it high), otherwise the latch could never be dropped.
+- Auto-sleep is inhibited while USB is connected (host sending SOF): deep sleep would drop the agent-notifier port (section 13).
 
 ---
 
@@ -293,6 +296,21 @@ Audio and SD work is pinned away from the UI task because an e-paper refresh blo
 5. **M4 Files + playback.**
 6. **M5 Settings + NVS.**
 7. **M6 Power:** sleep/wake, battery handling, soak tests (long recording, SD removal, power cut).
+
+---
+
+## 13. AI agent notifications (implemented)
+
+Full design: `docs/AI_AGENT_NOTIFY_PLAN.md`. Summary of what is built:
+
+- **Transport**: built-in USB-Serial/JTAG (`303A:1001`), shared with logs. `components/usb_link` installs the driver (1 KB RX/TX ring buffers), switches the USJ VFS to driver mode, and reads `\n`-terminated JSON lines (max `USB_LINK_LINE_MAX` = 512 B; lines not starting with `{` are ignored). Replies are `@AN {...}` lines written through stdout so they never interleave with `ESP_LOGx` output.
+- **Messages**: host sends `notify` / `clear` / `ping`; device answers `ack`, `pong` (`fw`, `busy`), `err` (`parse`, `type`, `id`, `long`), and `dismissed` after a tap on Dismiss. Fields are truncated to their buffer sizes and non-ASCII sequences become `?`.
+- **State**: `app_snapshot_t.agent` holds one notice (`permission` / `question`) with a `+N` pending counter, and an idle badge. Nothing times out.
+- **UI**: full-screen overlay on `lv_layer_top()` (above pages and bar, below `Off`) with agent, receive time, `+N`, kind, title, message (4 lines), project and a 200x48 Dismiss button. The page underneath is never switched, so hiding the overlay returns to it. `idle` notices only show an inverted `NAME ✓` badge on Home.
+- **Sound**: `/sdcard/ai_agent_confirmation.wav` (`AGENT_SD_WAV_PATH`), any 16-bit PCM WAV; `wav_read_info` walks RIFF chunks and returns the data offset. Interlock: idle → play; user file playing → stop it and play the chime (no resume); chime already playing → skip; recording → never touched, LED blinks 3×. Missing card/file → LED blinks 3× + one warning. One alert per `AGENT_CHIME_MIN_INTERVAL_MS` (10 s). Muted by the *Agent sound* setting.
+- **Host**: `tools/agent_notify/agent_notify.py` (pyserial), Claude Code hook example `claude-settings.example.json`, opencode plugin `opencode-plugin.js`.
+- **Port open without reset (verified on Linux)**: the OS raises DTR and RTS on open and pyserial then applies DTR before RTS, which briefly gives RTS=1/DTR=0, the esptool reset combination. The script opens with DTR=1/RTS=0 and drops DTR afterwards. macOS and Windows are still to be checked.
+- **Size**: image 970,124 B with this feature (factory partition 4,128,768 B); the 2.2 table predates it.
 
 ---
 

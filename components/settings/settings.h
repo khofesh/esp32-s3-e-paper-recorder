@@ -18,6 +18,7 @@ typedef struct {
     uint8_t mic_gain;        /* mic gain 0..100 */
     uint8_t volume;          /* speaker volume 0..100 */
     uint16_t auto_sleep_s;   /* idle seconds before sleep, 0 = never */
+    bool agent_sound;        /* chime on AI agent notices; appended, older blobs lack it */
 } app_settings_t;
 
 void settings_init(void);

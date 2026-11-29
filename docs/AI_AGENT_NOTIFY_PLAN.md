@@ -199,7 +199,7 @@ agent_notify.py claude-hook        # reads Claude Code hook JSON on stdin
 ```
 
 - **Port discovery**: `serial.tools.list_ports`, matching VID:PID `303A:1001`. `--port` or `AGENT_NOTIFY_PORT` overrides it. Typical names: Linux `/dev/ttyACM*`, macOS `/dev/cu.usbmodem*`, Windows `COMn`.
-- **Avoid resetting the board**: build `serial.Serial()` without a port, set `dtr = False` and `rts = False`, then set `.port` and `open()`. Verify on all three OSes (7).
+- **Avoid resetting the board**: build `serial.Serial()` without a port, set `dtr = True` and `rts = False`, set `.port`, `open()`, then `dtr = False`. With both lines low before open, Linux still reset the chip: the OS raises both lines on open and pyserial applies DTR before RTS, which briefly gives RTS=1/DTR=0 (verified on hardware). Verify on all three OSes (7).
 - **Never blocks the agent**: total timeout 1.5 s. A missing device, busy port or any error exits 0 silently (`-v` prints why).
 - `id`: `sha1(session_id + message)[:8]` for hooks, random otherwise.
 - Writes one line, waits up to 300 ms for `@AN {"t":"ack"…}`, skips non-`@AN` lines (logs), closes.
