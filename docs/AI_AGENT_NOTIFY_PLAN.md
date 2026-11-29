@@ -52,7 +52,7 @@ UTF-8 text, one JSON object per line, `\n` terminated, at most **512 bytes** per
 | `t` | yes | `notify`, `clear`, `ping` |
 | `id` | notify: yes | Opaque string, ≤ 16 chars. `clear` without `id` clears everything |
 | `agent` | no | `claude`, `opencode`, or any short label (≤ 16 chars); shown in the header |
-| `kind` | no | `permission` (needs approval), `question` (agent asked something), `idle` (finished, waiting). Default `permission` |
+| `kind` | no | `permission` (needs approval), `question` (agent asked something), `idle` (finished, waiting; quiet badge only, see 3.3). Default `permission` |
 | `title` | no | ≤ 24 chars, e.g. the tool name |
 | `msg` | no | ≤ 160 chars; wrapped and truncated on screen |
 | `proj` | no | ≤ 24 chars, usually the basename of the working directory |
@@ -108,9 +108,16 @@ typedef struct {
     uint8_t pending;     /* notices received while this one was showing */
     int hour, minute;    /* receive time, from RTC if valid */
 } agent_notice_t;
+
+typedef struct {
+    agent_notice_t notice;   /* permission / question: overlay */
+    bool idle_badge;         /* idle: badge on Home only */
+    char idle_id[17];
+    char idle_agent[17];
+} agent_state_t;
 ```
 
-One notice at a time: a new `notify` replaces the shown notice and increments `pending`, which the page shows as `+N`. `clear` with a matching id (or no id) sets `active = false`.
+One notice at a time: a new `permission`/`question` `notify` replaces the shown notice and increments `pending`, which the page shows as `+N`. An `idle` notify only sets `idle_badge` (and its id/agent); it never touches `notice` or `pending`. `clear` with a matching id (or no id) sets `active = false` and/or `idle_badge = false`. A new `permission`/`question` notice also clears the idle badge. Nothing times out on its own.
 
 ### 3.3 Confirmation page (`components/ui_bsp/custom/ui_pages.c`)
 
@@ -131,10 +138,13 @@ Overlay container built in `ui_pages_init()`, full 200x200, hidden by default, o
 ```
 
 - `ui_pages_poll()` already reads the snapshot on version changes. On `agent.active` going false→true, remember the current page and show the overlay. On true→false (Dismiss or a host `clear`), hide it and return to the remembered page.
+- No timeout: the overlay stays until the user taps Dismiss or the host sends `clear` (the `UserPromptSubmit`/`PostToolUse` hooks, 4.2).
 - Dismiss: `app_state` sets `active = false`, posts `EVT_AGENT_DISMISS`, and `usb_link` sends `dismissed`.
 - Refresh: one partial refresh on show and one on hide, which falls under the normal full-refresh-every-N rule (SPEC 9). No timers and nothing animated.
 - Any touch on the overlay counts as activity (`app_state_note_activity()`).
 - No Allow/Deny buttons in v1: the user answers in the terminal. See 6.
+
+**Idle badge** (`kind: idle`): no overlay, no sound. Home's status row shows a small inverted label with the agent name (e.g. `CLAUDE ✓`, MONTSERRAT_12). Only Home shows it; other pages are unchanged. One partial refresh when it appears and one when it goes; no refresh if Home is not showing (it is drawn next time Home opens). Removed by a host `clear` or by a new `permission`/`question` notice.
 
 ### 3.4 Sound (`components/user_app/user_app.cpp`)
 
@@ -147,7 +157,7 @@ If the card is not mounted, or the file is missing or does not parse: the page s
 **Code changes**
 - `storage_bsp`: make `wav_read_info` walk chunks instead of assuming the data starts at byte 44; the player seeks to the real data offset.
 - `user_app`: play the chime through the existing file path in `player_task` (power rail, `audio_play_begin`, writes, `audio_play_end`), with a flag marking it as the chime so the interlock can tell it apart from a user file.
-- New `play_chime()`, called from `app_task` on `EVT_AGENT_NOTIFY`; it checks the file exists before handing it to `player_task`.
+- New `play_chime()`, called from `app_task` on `EVT_AGENT_NOTIFY` for `permission`/`question` only (never `idle`); it checks the file exists before handing it to `player_task`.
 
 **Interlock** (one codec, SPEC 6):
 
@@ -156,7 +166,7 @@ If the card is not mounted, or the file is missing or does not parse: the page s
 | `APP_IDLE` | show | play chime |
 | `APP_PLAYING` (user file) | show | stop the user file, play chime, don't resume |
 | `APP_PLAYING` (chime already) | update | skip |
-| `APP_RECORDING` | show | **skip**: never touch a recording; the LED blinks 3× instead |
+| `APP_RECORDING` | show | **skip**: never touch a recording or stop it; the LED blinks 3× instead |
 
 - Rate limit: at most one chime every 10 s, so an agent firing several notifications in a row does not repeat the sound.
 - Volume: `settings()->volume`.
@@ -217,7 +227,7 @@ Hooks in `~/.claude/settings.json` (all projects) or `.claude/settings.json` (on
 
 - `Notification` fires on permission prompts and on idle waiting for input. `claude-hook` maps its stdin JSON (`message`, `cwd`, `session_id`, and `notification_type` where present) to `kind`, `msg`, `proj`, `id`.
 - `UserPromptSubmit` / `PostToolUse` → `clear`: once the user answers in the terminal, the board dismisses itself.
-- Optional `Stop` hook → `notify --kind idle`, for "finished" alerts right away instead of after the idle delay.
+- Optional `Stop` hook → `notify --kind idle`, for a "finished" badge right away instead of after the idle delay. `claude-hook` maps idle-type `Notification`s to `kind: idle` too, so they stay quiet.
 - Hook input fields and matcher names change between Claude Code releases; check them against the current hooks docs when implementing.
 
 ### 4.3 opencode
@@ -236,7 +246,7 @@ Anything that can run a shell command on "needs input" can call `agent_notify.py
 |---|---|---|
 | 1 | `usb_link` component: RX line assembly, `ping`→`pong`, logs still visible | `agent_notify.py ping` prints `pong` on Linux |
 | 2 | `app_state` notice + events; `notify`/`clear` parsing with truncation | notices show up in the log |
-| 3 | Confirmation overlay + Dismiss + return to the previous page | notify/clear/dismiss work from any page |
+| 3 | Confirmation overlay + Dismiss + return to the previous page; idle badge on Home | notify/clear/dismiss work from any page; `idle` shows only the badge |
 | 4 | Chunk-walking WAV parse, `play_chime()` from the SD file, interlock, rate limit, missing-file fallback | chime plays when idle; recording is untouched; no card → LED blink only |
 | 5 | `agent_sound` setting | toggling it mutes the chime |
 | 6 | `power_task` inhibits sleep while connected | board stays awake with USB in, sleeps as before on battery |
@@ -270,8 +280,8 @@ Anything that can run a shell command on "needs input" can call `agent_notify.py
 
 ---
 
-## 8. Open questions
+## 8. Decisions
 
-1. Sound during a recording: skip it (planned) or also stop the recording?
-2. Should the overlay time out by itself (for example after 10 min), or stay until it is dismissed or cleared?
-3. `idle` notices: show the full page like permissions, or something quieter (no sound, a small badge on Home)?
+1. Sound during a recording: skip it; the recording is never stopped (3.4).
+2. Overlay has no timeout; it stays until Dismiss or a host `clear` (3.3).
+3. `idle` notices are quiet: no overlay, no sound, a badge on Home (3.3).
