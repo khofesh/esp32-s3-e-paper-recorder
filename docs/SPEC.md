@@ -1,7 +1,7 @@
 # ESP32-S3 e-Paper Recorder — Spec v0.1
 
 Target board: Waveshare ESP32-S3-Touch-ePaper-1.54 (touch version, with battery)
-Framework: ESP-IDF >= 5.5.0 (required by Waveshare for this board)
+Framework: ESP-IDF 6.1 (minimum 5.5.0, required by Waveshare for this board)
 
 ---
 
@@ -99,7 +99,7 @@ Flash size: originally built for 4 MB (`CONFIG_ESPTOOLPY_FLASHSIZE_4MB`); correc
 
 ## 3. Software stack
 
-- ESP-IDF 5.5.x, C/C++ (Waveshare's drivers are C++ classes such as `I2cMasterBus`, `I2cFt6336Dev`).
+- ESP-IDF 6.1 (minimum 5.5), C/C++ (Waveshare's drivers are C++ classes such as `I2cMasterBus`, `I2cFt6336Dev`).
 - LVGL **8.3.11** (used by Waveshare examples 08, 09, 11, 12; v9.3.0 also exists in `10_LVGL_V9_Test`). Choose v8.3.11 to reuse their glue code.
 - Start the project from `11_FactoryProgram`: it already initializes power rails, I2C, touch, RTC, SD, ADC, SHTC3, buttons and codec in one place.
 - SensorLib (PCF85063), FatFs (ESP-IDF built-in), NVS for settings.

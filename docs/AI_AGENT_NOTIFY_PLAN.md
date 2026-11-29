@@ -81,12 +81,12 @@ Every line starts with `@AN ` so it can be told apart from `ESP_LOGx` output:
 - `usb_link_init()`: installs the USJ driver (`usb_serial_jtag_driver_install`, RX/TX ring buffers about 1 KB each) and starts the `usb_link` task.
 - `usb_link` task: core 0, priority 3, stack 4 KB.
   - Blocking `usb_serial_jtag_read_bytes()` with a 1 s timeout; assembles lines in a static 512-byte buffer.
-  - Parses with cJSON (IDF `json` component; if this IDF build lacks it, add `espressif/cjson` to `idf_component.yml`).
+  - Parses with cJSON: `espressif/cjson` from the component manager (ESP-IDF 6.x no longer ships the `json` component).
   - Fills the agent notice in `app_state` (3.2) and posts `EVT_AGENT_NOTIFY` / `EVT_AGENT_CLEAR`.
   - Replies with `usb_link_send()` (`@AN ` + JSON + `\n`), non-blocking with a short timeout so a host that never reads cannot stall the task.
 - `usb_link_connected()`: wraps `usb_serial_jtag_is_connected()` (true while the host sends SOF frames).
 - Console: logs keep going through the secondary console. After the driver is installed, switch the VFS to it (`usb_serial_jtag_vfs_use_driver()`) so log writes and protocol writes do not race on the FIFO.
-- `REQUIRES esp_driver_usb_serial_jtag json app_state esp_timer`.
+- `REQUIRES esp_driver_usb_serial_jtag app_state esp_timer`; `espressif/cjson` declared in the component's `idf_component.yml`.
 
 ### 3.2 `app_state`
 
