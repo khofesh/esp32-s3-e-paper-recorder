@@ -14,6 +14,7 @@ typedef enum {
     APP_RECORDING,
     APP_PLAYING,
     APP_SLEEPING,
+    APP_POWER_OFF,
 } app_state_t;
 
 typedef enum {

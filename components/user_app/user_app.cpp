@@ -96,8 +96,22 @@ static void audio_power_end(void)
 
 void user_app_init(void)
 {
+    /* Drive the latch high before releasing the deep-sleep pad hold, so GPIO17
+     * never glitches low (that would cut battery power). */
     board_div.VBAT_POWER_ON();
+    rtc_gpio_hold_dis((gpio_num_t)VBAT_PWR_PIN);
     board_div.POWEER_EPD_ON();
+
+    /* ext1 wake leaves the buttons muxed to RTC IO; hand them back to GPIO. */
+    rtc_gpio_deinit(BOOT_BUTTON_PIN);
+    rtc_gpio_deinit(PWR_BUTTON_PIN);
+    gpio_config_t btn = {};
+    btn.pin_bit_mask = 1ULL << PWR_BUTTON_PIN;
+    btn.mode = GPIO_MODE_INPUT;
+    btn.pull_up_en = GPIO_PULLUP_ENABLE;
+    btn.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    btn.intr_type = GPIO_INTR_DISABLE;
+    ESP_ERROR_CHECK(gpio_config(&btn));
 
     /* DFS only: CPU scales down to 80 MHz when idle. Light sleep stays off
      * because the FT6336 INT is not a wake source (touch would be ignored) and
@@ -515,6 +529,90 @@ static void power_task(void *arg)
     }
 }
 
+/* --------------------------- power button ------------------------- */
+
+static bool pwr_pressed(void)
+{
+    return gpio_get_level(PWR_BUTTON_PIN) == 0;
+}
+
+static bool wait_state(app_state_t want, uint32_t timeout_ms)
+{
+    for (uint32_t t = 0; t < timeout_ms; t += 50) {
+        if (app_state_state() == want) {
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    return app_state_state() == want;
+}
+
+static void power_off(void)
+{
+    ESP_LOGI(TAG, "Power off requested");
+    app_state_t st = app_state_state();
+    if (st == APP_RECORDING) {
+        stop_recording();
+    } else if (st == APP_PLAYING) {
+        stop_playback();
+    }
+    if (st == APP_RECORDING || st == APP_PLAYING) {
+        if (!wait_state(APP_IDLE, 5000)) {
+            ESP_LOGW(TAG, "audio did not stop in time");
+        }
+    }
+
+    app_state_set_state(APP_POWER_OFF);
+    for (uint32_t t = 0; t < 5000 && !ui_pages_off_drawn(); t += 50) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    driver->EPD_Shutdown();
+    board_div.POWEER_EPD_OFF();
+    board_div.POWEER_Audio_OFF();
+
+    /* The PWR button itself feeds the rail while held: power only drops on release. */
+    while (pwr_pressed()) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    vTaskDelay(pdMS_TO_TICKS(50));
+    board_div.VBAT_POWER_OFF();
+    vTaskDelay(pdMS_TO_TICKS(1000));
+
+    /* Still running: USB is powering the board. Sleep until a button press. */
+    ESP_LOGI(TAG, "External power present, deep sleep instead");
+    uint64_t mask = (1ULL << BOOT_BUTTON_PIN) | (1ULL << PWR_BUTTON_PIN);
+    rtc_gpio_pullup_en(BOOT_BUTTON_PIN);
+    rtc_gpio_pulldown_dis(BOOT_BUTTON_PIN);
+    rtc_gpio_pullup_en(PWR_BUTTON_PIN);
+    rtc_gpio_pulldown_dis(PWR_BUTTON_PIN);
+    esp_sleep_enable_ext1_wakeup(mask, ESP_EXT1_WAKEUP_ANY_LOW);
+    esp_deep_sleep_start();
+}
+
+static void button_task(void *arg)
+{
+    /* Arm only after a release: the press that powered on or woke the board
+     * must not count as a power-off hold. */
+    bool armed = false;
+    uint32_t held_ms = 0;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+        if (!pwr_pressed()) {
+            armed = true;
+            held_ms = 0;
+            continue;
+        }
+        if (!armed) {
+            continue;
+        }
+        app_state_note_activity();
+        held_ms += 50;
+        if (held_ms >= PWR_HOLD_OFF_MS) {
+            power_off();
+        }
+    }
+}
+
 /* ----------------------------- start ----------------------------- */
 
 void user_app_start(void)
@@ -522,4 +620,5 @@ void user_app_start(void)
     xTaskCreatePinnedToCore(app_task, "app", 5 * 1024, nullptr, 5, nullptr, 1);
     xTaskCreatePinnedToCore(sensor_task, "sensor", 4 * 1024, nullptr, 3, nullptr, 0);
     xTaskCreatePinnedToCore(power_task, "power", 3 * 1024, nullptr, 2, nullptr, 0);
+    xTaskCreatePinnedToCore(button_task, "button", 3 * 1024, nullptr, 3, nullptr, 0);
 }

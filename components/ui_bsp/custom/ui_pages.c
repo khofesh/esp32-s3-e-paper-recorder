@@ -56,6 +56,10 @@ static rtc_datetime_t s_time_edit;
 static lv_obj_t *s_slot[4];
 static lv_obj_t *s_slot_txt[4];
 
+/* ---- Power-off screen ---- */
+static lv_obj_t *s_off;
+static volatile bool s_off_drawn;
+
 static int s_page_idx;
 static uint32_t s_last_version;
 static app_state_t s_last_state;
@@ -866,6 +870,18 @@ static void build_bar(void)
     }
 }
 
+static void build_off(void)
+{
+    s_off = make_container(lv_layer_top(), 0, 0, EPD_WIDTH, EPD_HEIGHT);
+    lv_obj_t *t = make_label(s_off, &lv_font_montserrat_28, lv_color_black());
+    ui_set_text(t, "Off");
+    lv_obj_align(t, LV_ALIGN_CENTER, 0, -16);
+    lv_obj_t *h = make_label(s_off, &lv_font_montserrat_12, lv_color_black());
+    ui_set_text(h, "Hold PWR to turn on");
+    lv_obj_align(h, LV_ALIGN_CENTER, 0, 20);
+    lv_obj_add_flag(s_off, LV_OBJ_FLAG_HIDDEN);
+}
+
 static void refresh_page(int idx)
 {
     switch (idx) {
@@ -918,6 +934,7 @@ void ui_pages_init(void)
     build_files();
     build_settings();
     build_bar();
+    build_off();
 
     lv_indev_t *indev = lv_indev_create();
     lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
@@ -938,6 +955,14 @@ void ui_pages_poll(void)
         return;
     }
     app_state_t st = app_state_state();
+    if (st == APP_POWER_OFF) {
+        if (!s_off_drawn) {
+            lv_obj_remove_flag(s_off, LV_OBJ_FLAG_HIDDEN);
+            lv_refr_now(NULL);
+            s_off_drawn = true;
+        }
+        return;
+    }
     bool state_changed = (st != s_last_state);
 
     uint32_t v = app_state_version();
@@ -960,4 +985,9 @@ void ui_pages_poll(void)
     } else if (s_page_idx == 3) {
         refresh_settings();
     }
+}
+
+bool ui_pages_off_drawn(void)
+{
+    return s_off_drawn;
 }

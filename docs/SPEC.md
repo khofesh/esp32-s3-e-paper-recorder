@@ -258,6 +258,8 @@ Audio and SD work is pinned away from the UI task because an e-paper refresh blo
 - Recording and playback keep the system awake.
 - Wake sources: RTC alarm (demonstrated by Waveshare), PWR button. **Touch wake from deep sleep is unverified**: it depends on the FT6336 INT pin being an RTC-capable GPIO. Check the schematic. If not, the user presses PWR to wake.
 - Battery low (<10%): stop recording cleanly, show warning.
+- PWR hold 2 s (implemented): finalize recording / stop playback, draw `Off`, shut the panel down, release the battery latch (GPIO17) when the button is let go. If still powered (USB), deep sleep with PWR/BOOT wake. The press that powers on or wakes the board is ignored until the button is released once.
+- The deep-sleep pad hold on GPIO17 is released at boot (after driving it high), otherwise the latch could never be dropped.
 
 ---
 

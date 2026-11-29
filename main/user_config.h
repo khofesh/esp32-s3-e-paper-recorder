@@ -30,6 +30,9 @@
 #define PWR_BUTTON_PIN  GPIO_NUM_18
 #define LED_PIN         GPIO_NUM_3
 
+/*PWR button: hold this long to power off*/
+#define PWR_HOLD_OFF_MS 2000
+
 /*Low-power wake-up*/
 #define ext_wakeup_pin_1 GPIO_NUM_0
 
